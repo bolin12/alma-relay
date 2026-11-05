@@ -217,6 +217,15 @@ export class FakeAgent {
                     this.send({ t: 'hend', id: frame.id });
                     break;
                 }
+                // A test path: a response body that starts with a frame whose
+                // base64 payload is not valid base64.
+                if (frame.path.startsWith('/api/bad-b64')) {
+                    this.send({ t: 'hres', id: frame.id, status: 200, headers: { 'content-type': 'text/plain' } });
+                    this.send({ t: 'hchunk', id: frame.id, b: '!!!aGVsbG8=' }); // garbage + "hello"
+                    this.sendBody(frame.id, Buffer.from('world'));
+                    this.send({ t: 'hend', id: frame.id });
+                    break;
+                }
                 const req = httpRequest(
                     {
                         host: '127.0.0.1',
