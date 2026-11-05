@@ -50,6 +50,8 @@ const CLIENT_MAX_MESSAGE = 24 * MB; // phone WebSocket message, protocol 2
 // Below this a body is buffered in the Worker when it may have to be offered
 // to two tunnels (see legacy tunnels); above it the Worker asks first.
 const SMALL_BODY = 1 * MB;
+// Phone bytes held while the desktop opens its side of a bridged socket.
+const OPEN_QUEUE_MAX = 4 * MB;
 
 /** A non-negative number from the environment, or the default. 0 means "no limit". */
 const limit = (value, fallback) => {
@@ -258,7 +260,7 @@ export class TunnelDO extends DurableObject {
         // In-memory only: every entry belongs to a live request/socket, and
         // the DO cannot hibernate while one is active.
         this.pending = new Map(); // id -> {enqueue, close, fail, headResolve, timer, headersSent}
-        this.preOpenQueues = new Map(); // client ws id -> frames queued until agent sends wopened
+        this.preOpenQueues = new Map(); // client ws id -> {frames, bytes} queued until agent sends wopened
         // Phone messages held while the desktop is away and may resume
         // (client ws id -> {bytes, items}). In memory only: if the DO is
         // evicted meanwhile they are lost, and the desktop's end-to-end
@@ -427,7 +429,7 @@ export class TunnelDO extends DurableObject {
         const [client, server] = Object.values(pair);
         this.ctx.acceptWebSocket(server, ['client', `c:${id}`]);
         server.serializeAttachment({ role: 'client', id });
-        this.preOpenQueues.set(id, []);
+        this.preOpenQueues.set(id, { frames: [], bytes: 0 });
         this.sendToAgent({ t: 'wopen', id, path: url.pathname + url.search });
         return new Response(null, { status: 101, webSocket: client });
     }
@@ -714,8 +716,21 @@ export class TunnelDO extends DurableObject {
                 return;
             }
             const queue = this.preOpenQueues.get(attachment.id);
-            if (queue) queue.push(message);
-            else if (!this.agentSocket()) this.park(ws, attachment.id, message);
+            if (queue) {
+                queue.frames.push(message);
+                queue.bytes += bytes;
+                if (queue.bytes > OPEN_QUEUE_MAX) {
+                    // The desktop has not opened its side yet, so the data waits
+                    // in this Durable Object's memory. Cut the phone off instead
+                    // of holding on to it (the Node edition closes with 1009).
+                    this.preOpenQueues.delete(attachment.id);
+                    try {
+                        ws.close(1009, 'Too much data before the desktop answered');
+                    } catch {
+                        /* client gone */
+                    }
+                }
+            } else if (!this.agentSocket()) this.park(ws, attachment.id, message);
             else this.sendWsToAgent(attachment.id, message);
             return;
         }
@@ -872,7 +887,7 @@ export class TunnelDO extends DurableObject {
             case 'wopened': {
                 const queue = this.preOpenQueues.get(String(frame.id));
                 this.preOpenQueues.delete(String(frame.id));
-                for (const queued of queue || []) this.sendWsToAgent(String(frame.id), queued);
+                for (const queued of queue?.frames || []) this.sendWsToAgent(String(frame.id), queued);
                 break;
             }
             case 'werr': {
