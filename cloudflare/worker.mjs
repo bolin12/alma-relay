@@ -266,6 +266,7 @@ export class TunnelDO extends DurableObject {
         // evicted meanwhile they are lost, and the desktop's end-to-end
         // layer finds the gap and drops that phone's socket alone.
         this.parked = new Map();
+        this.queueKeepalive = null; // timer holding the DO awake while the queue has entries
         this.counter = 0;
         // Protocol 3: response body / WebSocket bytes acknowledged per stream.
         this.acks = new AckBatcher((id, n) => this.sendToAgent({ t: 'ack', id, n }));
@@ -430,6 +431,7 @@ export class TunnelDO extends DurableObject {
         this.ctx.acceptWebSocket(server, ['client', `c:${id}`]);
         server.serializeAttachment({ role: 'client', id });
         this.preOpenQueues.set(id, { frames: [], bytes: 0 });
+        this.syncQueueKeepalive();
         this.sendToAgent({ t: 'wopen', id, path: url.pathname + url.search });
         return new Response(null, { status: 101, webSocket: client });
     }
@@ -724,6 +726,7 @@ export class TunnelDO extends DurableObject {
                     // in this Durable Object's memory. Cut the phone off instead
                     // of holding on to it (the Node edition closes with 1009).
                     this.preOpenQueues.delete(attachment.id);
+                    this.syncQueueKeepalive();
                     try {
                         ws.close(1009, 'Too much data before the desktop answered');
                     } catch {
@@ -887,11 +890,13 @@ export class TunnelDO extends DurableObject {
             case 'wopened': {
                 const queue = this.preOpenQueues.get(String(frame.id));
                 this.preOpenQueues.delete(String(frame.id));
+                this.syncQueueKeepalive();
                 for (const queued of queue?.frames || []) this.sendWsToAgent(String(frame.id), queued);
                 break;
             }
             case 'werr': {
                 this.preOpenQueues.delete(String(frame.id));
+                this.syncQueueKeepalive();
                 this.closeClientSocket(String(frame.id), 1011, 'Desktop could not open the socket');
                 break;
             }
@@ -908,6 +913,7 @@ export class TunnelDO extends DurableObject {
             }
             case 'wclose': {
                 this.preOpenQueues.delete(String(frame.id));
+                this.syncQueueKeepalive();
                 this.closeClientSocket(String(frame.id), sanitizeCloseCode(frame.code), String(frame.reason || ''));
                 break;
             }
@@ -916,6 +922,22 @@ export class TunnelDO extends DurableObject {
 
     clientSocket(id) {
         return this.ctx.getWebSockets(`c:${id}`)[0] || null;
+    }
+
+    /**
+     * The queue lives only in this object's memory: if the DO hibernated
+     * between `wopen` and `wopened`, the frames would be gone (in-memory
+     * state does not survive a wake; a socket attachment holds at most
+     * 16 KiB). A scheduled timer is what keeps a Durable Object awake,
+     * so one runs while any queue has entries.
+     */
+    syncQueueKeepalive() {
+        if (this.preOpenQueues.size > 0 && !this.queueKeepalive) {
+            this.queueKeepalive = setInterval(() => {}, 60_000);
+        } else if (this.preOpenQueues.size === 0 && this.queueKeepalive) {
+            clearInterval(this.queueKeepalive);
+            this.queueKeepalive = null;
+        }
     }
 
     closeClientSocket(id, code, reason) {
@@ -953,6 +975,7 @@ export class TunnelDO extends DurableObject {
         } else if (attachment.role === 'client') {
             this.preOpenQueues.delete(attachment.id);
             this.parked.delete(attachment.id);
+            this.syncQueueKeepalive();
             this.sendToAgent({ t: 'wclose', id: attachment.id, code: sanitizeCloseCode(code), reason: closeReason(reason) });
         }
     }
@@ -981,6 +1004,7 @@ export class TunnelDO extends DurableObject {
             this.pending.delete(id);
         }
         this.preOpenQueues.clear();
+        this.syncQueueKeepalive();
     }
 
     /** Hold a phone message for a desktop that may resume; a phone that sends too much meanwhile is let go. */
