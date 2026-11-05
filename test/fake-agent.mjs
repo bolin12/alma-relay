@@ -211,6 +211,12 @@ export class FakeAgent {
                     this.send({ t: 'herr', id: frame.id, message: 'the desktop gave up mid-response' });
                     break;
                 }
+                // A test path: end the response before ever sending a head.
+                if (frame.path.startsWith('/api/no-head')) {
+                    this.sendBody(frame.id, Buffer.from('no-head-body'));
+                    this.send({ t: 'hend', id: frame.id });
+                    break;
+                }
                 const req = httpRequest(
                     {
                         host: '127.0.0.1',
