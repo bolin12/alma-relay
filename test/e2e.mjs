@@ -157,6 +157,12 @@ const backend = createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': ['a=1; Path=/', 'b=2; Path=/'] });
         return res.end('cookies');
     }
+    if (req.url === '/api/status-600') {
+        // A status the web platform cannot represent (a Response takes
+        // 200-599). Node can pass it on, a Worker cannot.
+        res.writeHead(600, { 'content-type': 'text/plain' });
+        return res.end('nope');
+    }
     if (req.url === '/api/drop') {
         // The desktop's own request fails before any response head → herr.
         return req.socket.destroy();
@@ -349,11 +355,13 @@ for (const PROTO of [1, 2, 3]) {
             const cookies = res.headers.getSetCookie();
             check('two Set-Cookie headers stay two headers', res.status === 200 && cookies.length === 2 && cookies[0] === 'a=1; Path=/' && cookies[1] === 'b=2; Path=/', JSON.stringify(cookies));
         }
-        if (EDITION === 'cloudflare') {
-            // A status outside 200-599 cannot be built into a web Response;
+        {
+            // A status outside 200-599 cannot be built into a web Response:
             // the phone gets the relay's own answer, not a worker-level error.
-            const status = await fetch(`${base}/api/status-99`).then(r => r.status, () => 'error');
-            check('a status the platform cannot represent → 502', status === 502, String(status));
+            const status = await fetch(`${base}/api/status-600`).then(r => r.status, () => 'error');
+            if (EDITION === 'cloudflare') check('a status the platform cannot represent → 502', status === 502, String(status));
+            // Node can send the status as it is.
+            else check('an unusual status passes through', status === 600, String(status));
         }
         {
             const res = await fetch(`${base}/api/drop`);
