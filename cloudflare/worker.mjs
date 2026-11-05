@@ -730,6 +730,7 @@ export class TunnelDO extends DurableObject {
         const attachment = ws.deserializeAttachment() || {};
 
         if (attachment.role === 'client') {
+            if (attachment.agentClosed) return; // the desktop is done with it
             // Phone -> desktop traffic on a bridged socket. Protocol 1
             // base64s this into a wmsg frame: past FRAME1_MAX the frame would
             // exceed what the DO can send, and the agent connection dies.
@@ -928,6 +929,7 @@ export class TunnelDO extends DurableObject {
             }
             case 'werr': {
                 this.preOpenQueues.delete(String(frame.id));
+                this.markAgentClosed(String(frame.id));
                 this.closeClientSocket(String(frame.id), 1011, 'Desktop could not open the socket');
                 break;
             }
@@ -944,6 +946,7 @@ export class TunnelDO extends DurableObject {
             }
             case 'wclose': {
                 this.preOpenQueues.delete(String(frame.id));
+                this.markAgentClosed(String(frame.id));
                 this.closeClientSocket(String(frame.id), sanitizeCloseCode(frame.code), String(frame.reason || ''));
                 break;
             }
@@ -963,6 +966,22 @@ export class TunnelDO extends DurableObject {
             client.close(code, closeReason(reason));
         } catch {
             /* ignore */
+        }
+    }
+
+    /**
+     * The desktop is done with this socket: when the phone's close event
+     * arrives, the relay must not send a `wclose` back for a socket the
+     * desktop itself just closed or failed to open (Node deletes its bridge
+     * first, so its close handler stays silent for these).
+     */
+    markAgentClosed(id) {
+        const client = this.clientSocket(id);
+        if (!client) return;
+        try {
+            client.serializeAttachment({ role: 'client', id, agentClosed: true });
+        } catch {
+            /* gone */
         }
     }
 
@@ -990,7 +1009,7 @@ export class TunnelDO extends DurableObject {
             this.preOpenQueues.delete(attachment.id);
             this.parked.delete(attachment.id);
             this.syncQueueKeepalive();
-            this.sendToAgent({ t: 'wclose', id: attachment.id, code: sanitizeCloseCode(code), reason: closeReason(reason) });
+            if (!attachment.agentClosed) this.sendToAgent({ t: 'wclose', id: attachment.id, code: sanitizeCloseCode(code), reason: closeReason(reason) });
         }
     }
 
@@ -1002,6 +1021,8 @@ export class TunnelDO extends DurableObject {
         this.parked.clear();
         for (const client of this.ctx.getWebSockets('client')) {
             try {
+                const att = client.deserializeAttachment() || {};
+                if (att.role === 'client') client.serializeAttachment({ ...att, agentClosed: true });
                 client.close(1012, reason);
             } catch {
                 /* ignore */
@@ -1053,6 +1074,9 @@ export class TunnelDO extends DurableObject {
                 kept.push({ id, items: this.parked.get(id)?.items || [] });
                 continue;
             }
+            // The desktop already dropped this one (it was not in `resume`):
+            // its close must not come back to the desktop as a wclose.
+            if (id) this.markAgentClosed(id);
             try {
                 client.close(1012, 'Desktop reconnected');
             } catch {
