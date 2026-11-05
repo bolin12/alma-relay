@@ -938,7 +938,7 @@ export class TunnelDO extends DurableObject {
         } else if (attachment.role === 'client') {
             this.preOpenQueues.delete(attachment.id);
             this.parked.delete(attachment.id);
-            this.sendToAgent({ t: 'wclose', id: attachment.id, code: 1000 });
+            this.sendToAgent({ t: 'wclose', id: attachment.id, code: sanitizeCloseCode(code), reason: closeReason(reason) });
         }
     }
 
