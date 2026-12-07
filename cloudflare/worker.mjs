@@ -500,6 +500,17 @@ export class TunnelDO extends DurableObject {
             headers[k] = value;
         }
 
+        // The Node edition caps the concurrent requests one desktop may have
+        // (MAX_REQUESTS_PER_AGENT, refused with 503 at the door). The pending
+        // entries are exactly the requests in flight here: one per phone
+        // request, dropped when the response ends, fails or is cancelled.
+        // The check and the set below are adjacent, so no request can slip
+        // past the cap while another one is admitted.
+        const requestCap = limit(this.env.MAX_REQUESTS_PER_AGENT, 256);
+        if (requestCap && this.pending.size >= requestCap) {
+            return json(503, { error: 'Too many concurrent requests to this desktop' });
+        }
+
         const entry = {
             enqueue: null,
             close: null,

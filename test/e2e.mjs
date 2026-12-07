@@ -56,6 +56,12 @@ const sha = b => createHash('sha256').update(b).digest('hex');
 const bigPayload = randomBytes(5 * 1024 * 1024);
 let lastSlowClosed = false;
 const firehose = { written: 0, closed: false };
+// Responses the backend keeps open until the test releases them: the request
+// stays in flight for as long as the test wants it to.
+const heldResponses = [];
+function releaseHeldResponses() {
+    while (heldResponses.length) heldResponses.shift().end();
+}
 
 const backend = createServer((req, res) => {
     if (req.url === '/api/health') {
@@ -102,6 +108,17 @@ const backend = createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('data: first\n\n');
         res.on('close', () => (lastSlowClosed = true));
+        return;
+    }
+    if (req.url === '/api/hold') {
+        // A response that is never finished until the test says so.
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"ok":true}');
+        heldResponses.push(res);
+        res.on('close', () => {
+            const at = heldResponses.indexOf(res);
+            if (at >= 0) heldResponses.splice(at, 1);
+        });
         return;
     }
     if (req.url === '/api/bad-b64') {
@@ -796,6 +813,40 @@ if (EDITION === 'cloudflare') {
         moved.close();
     } catch (e) {
         check('suite: legacy tunnels', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1.9 (Cloudflare edition): one desktop's concurrent requests are
+// capped, like the Node edition's MAX_REQUESTS_PER_AGENT
+// ---------------------------------------------------------------------------
+if (EDITION === 'cloudflare') {
+    const relay = await startRelay({ MAX_REQUESTS_PER_AGENT: '2' });
+    try {
+        const CODE = newCode();
+        const base = `${relay.origin}/c/${CODE}`;
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3 });
+
+        // Two requests the backend keeps open stay in flight.
+        const held = [fetch(`${base}/api/hold`), fetch(`${base}/api/hold`)];
+        check('both requests reach the desktop', await waitFor(() => agent.hreqs.length === 2), `${agent.hreqs.length} requests`);
+
+        const third = await fetch(`${base}/api/health`);
+        check('MAX_REQUESTS_PER_AGENT → 503', third.status === 503, `status=${third.status}`);
+        check('…and the phone is told why', (await third.json().catch(() => null))?.error === 'Too many concurrent requests to this desktop');
+
+        // The backend finishes them: the slots are free again.
+        releaseHeldResponses();
+        const answers = await Promise.all(held.map(p => p.then(r => r.text().catch(() => ''), () => '')));
+        check('the held requests are answered', answers.every(a => a.includes('ok')), answers.join(','));
+        await sleep(300);
+        const after = await fetch(`${base}/api/health`);
+        check('request slots free up again', after.status === 200, `status=${after.status}`);
+    } catch (e) {
+        check('suite: concurrent request cap', false, e.stack);
         if (relay.log) console.log(relay.log());
     } finally {
         relay.stop();
