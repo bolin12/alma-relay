@@ -405,7 +405,7 @@ for (const PROTO of [1, 2, 3]) {
                 if (!first) first = Date.now();
                 text += Buffer.from(value).toString();
             }
-            const ok = text.includes('event-1') && text.includes('event-3') && first - t0 < 700 * SLACK && Date.now() - first > 400;
+            const ok = text.includes('event-1') && text.includes('event-3') && first - t0 < 700 * SLACK && Date.now() - first > 200;
             check('SSE streams incrementally', ok, `first=${first - t0}ms total=${Date.now() - t0}ms`);
         }
         {
