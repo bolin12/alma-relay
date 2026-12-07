@@ -1,6 +1,6 @@
 {
     "name": "alma-relay",
-    "version": "1.5.2",
+    "version": "1.6.0",
     "description": "Self-hostable relay that lets the Alma mobile app reach your desktop Alma from anywhere — Node/Docker or Cloudflare Workers",
     "license": "MIT",
     "type": "module",
