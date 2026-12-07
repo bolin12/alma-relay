@@ -130,7 +130,9 @@ settings) on Cloudflare. All of them are optional.
 | `STALL_TIMEOUT_S` | Cut off a phone that reads nothing for this many seconds (Node), or a protocol-2 desktop that takes in none of an upload (both editions) (`60`). See [flow control](docs/PROTOCOL.md#flow-control-node-edition). |
 | `RESUME_GRACE_S` | How long phone sockets wait for a desktop whose connection dropped to [resume](docs/PROTOCOL.md#resume) (`30`). |
 | `RELAY_PROTOCOL` | Newest protocol offered to desktops (`3`). `2` turns off [per-stream flow control](docs/PROTOCOL.md#protocol-3); `1` also turns off [protocol 2](docs/PROTOCOL.md#protocol-2) (streamed uploads, binary frames). |
-| `LOCATION_HINT` | Cloudflare only: where tunnels live, for example `apac`, `enam` or `weur`. By default a tunnel is created near the desktop. Set this when the desktop sits behind a proxy far away from the phone. Changing it moves each desktop to a new tunnel the next time it redials; phones find desktops that haven't yet. |
+| `LOCATION_HINT` | Cloudflare only: where tunnels live — `"auto"` places each desktop in its nearest macro-region (`apac`, `enam`, `wnam`, `weur`) with 1-hop same-region routing, parallel cross-region fallback, and automatic cross-region takeover (`4000`); or set a fixed hint such as `apac`, `enam`, `weur`. Changing it moves each desktop on next redial without dropping phones still finding old tunnels. |
+| `DEFAULT_LOCATION_HINT` | Cloudflare only: fallback macro-region when `LOCATION_HINT=auto` and `request.cf` has no continent (`apac`). |
+| `LEGACY_FALLBACK` | Cloudflare only: set `0` to stop probing legacy un-hinted tunnels once every desktop has reconnected under `LOCATION_HINT` (`1`). |
 | `TURN_URLS` / `TURN_SECRET` / `TURN_TTL` | Serve TURN credentials for the phone's live view of the desktop browser (WebRTC). `TURN_PROVIDER=coturn` (the default). |
 | `TURN_PROVIDER` | `coturn` (default) or `cloudflare` — which TURN service `/turn` mints credentials from (see below). |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | A Cloudflare TURN key (dashboard → Calls), needed when `TURN_PROVIDER=cloudflare`. |

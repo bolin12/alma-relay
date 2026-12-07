@@ -22,7 +22,9 @@
         //   TURN_PROVIDER           "coturn" (default) or "cloudflare"
         //   TURN_KEY_ID / TURN_KEY_API_TOKEN   Cloudflare TURN key (TURN_PROVIDER=cloudflare)
         //
-        // "LOCATION_HINT": "apac",
+        // "LOCATION_HINT": "auto",          // "auto" (nearest of apac/enam/wnam/weur via request.cf) or a fixed hint like "apac"
+        // "DEFAULT_LOCATION_HINT": "apac",  // fallback region when LOCATION_HINT="auto" and request.cf is absent
+        // "LEGACY_FALLBACK": "0",           // skip probing un-hinted legacy DOs once all desktops migrated
         // "MAX_BODY_MB": "100",      // uploads to protocol-2 desktops
         // "RELAY_PROTOCOL": "1",     // stop offering protocol 2
         // "TURN_URLS": "stun:turn.example.com:3478,turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp",

@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.6.0';
+export const VERSION = '1.7.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -94,12 +94,36 @@ export class AckBatcher {
 }
 
 const textEncoder = new TextEncoder();
+export const textDecoder = new TextDecoder();
+
+/** Precomputed byte -> two-char lowercase hex lookup (avoids per-byte arrays in sha256hex). */
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
 /** `[kind:u8][idLength:u8][id:utf8][payload]` */
 export function encodeBinary(kind, id, payload) {
-    const idBytes = textEncoder.encode(String(id));
-    if (idBytes.length > 255) throw new Error('frame id too long');
+    const idStr = String(id);
     const bytes = typeof payload === 'string' ? textEncoder.encode(payload) : payload;
+    // Fast path for pure-ASCII stream ids (e.g. "w1-482910", "h42"): avoids an intermediate Uint8Array.
+    let ascii = idStr.length <= 255;
+    if (ascii) {
+        for (let i = 0; i < idStr.length; i++) {
+            if (idStr.charCodeAt(i) >= 0x80) {
+                ascii = false;
+                break;
+            }
+        }
+    }
+    if (ascii) {
+        const idLen = idStr.length;
+        const out = new Uint8Array(2 + idLen + bytes.length);
+        out[0] = kind;
+        out[1] = idLen;
+        for (let i = 0; i < idLen; i++) out[2 + i] = idStr.charCodeAt(i);
+        out.set(bytes, 2 + idLen);
+        return out;
+    }
+    const idBytes = textEncoder.encode(idStr);
+    if (idBytes.length > 255) throw new Error('frame id too long');
     const out = new Uint8Array(2 + idBytes.length + bytes.length);
     out[0] = kind;
     out[1] = idBytes.length;
@@ -111,9 +135,59 @@ export function encodeBinary(kind, id, payload) {
 /** -> {kind, id, data} (data is a view into `bytes`), or null if malformed. */
 export function decodeBinary(bytes) {
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (view.length < 2 || view.length < 2 + view[1]) return null;
-    const id = new TextDecoder().decode(view.subarray(2, 2 + view[1]));
-    return { kind: view[0], id, data: view.subarray(2 + view[1]) };
+    if (view.length < 2) return null;
+    const idLen = view[1];
+    const dataOff = 2 + idLen;
+    if (view.length < dataOff) return null;
+    let id = '';
+    let ascii = true;
+    for (let i = 2; i < dataOff; i++) {
+        const c = view[i];
+        if (c >= 0x80) {
+            ascii = false;
+            break;
+        }
+        id += String.fromCharCode(c);
+    }
+    if (!ascii) id = textDecoder.decode(view.subarray(2, dataOff));
+    return { kind: view[0], id, data: view.subarray(dataOff) };
+}
+
+/** Macro-regions used when Cloudflare `LOCATION_HINT=auto` places each desktop near its edge. */
+export const AUTO_LOCATION_HINTS = Object.freeze(['apac', 'enam', 'wnam', 'weur']);
+const AUTO_HINT_SET = new Set(AUTO_LOCATION_HINTS);
+
+/** Returns a canonical macro-region hint if valid for `auto` mode, else null. */
+export function validAutoHint(value) {
+    const h = String(value || '').trim().toLowerCase();
+    return AUTO_HINT_SET.has(h) ? h : null;
+}
+
+/**
+ * Picks the nearest Cloudflare Durable Object macro-region from `request.cf`.
+ * Keeps 4 macro-regions (`apac`, `enam`, `wnam`, `weur`) so same-region traffic
+ * hits local DOs in 1 hop and cross-region fallback probes at most 3 siblings.
+ */
+export function selectLocationHint(cf, fallback = 'apac') {
+    const fb = validAutoHint(fallback) || 'apac';
+    const continent = String(cf?.continent || '').trim().toUpperCase();
+    switch (continent) {
+        case 'AS':
+        case 'OC':
+            return 'apac';
+        case 'EU':
+        case 'AF':
+            return 'weur';
+        case 'SA':
+        case 'AN':
+            return 'enam';
+        case 'NA': {
+            const lon = Number(cf?.longitude);
+            return Number.isFinite(lon) && lon < -100 ? 'wnam' : 'enam';
+        }
+        default:
+            return fb;
+    }
 }
 
 /** Phone-facing paths look like /c/<code>/rest?query. Never log the code. */
@@ -128,11 +202,11 @@ export function parseClientPath(pathWithQuery) {
 
 export const isTokenHash = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 
-const enc = new TextEncoder();
-
 export async function sha256hex(text) {
-    const digest = await crypto.subtle.digest('SHA-256', enc.encode(text));
-    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', textEncoder.encode(text)));
+    let hex = '';
+    for (let i = 0; i < digest.length; i++) hex += HEX[digest[i]];
+    return hex;
 }
 
 export function b64encode(bytes) {
@@ -166,8 +240,8 @@ function b64urlDecode(s) {
 
 /** Constant-time string compare (length leaks, content doesn't). */
 export function safeEqual(a, b) {
-    const x = enc.encode(String(a));
-    const y = enc.encode(String(b));
+    const x = textEncoder.encode(String(a));
+    const y = textEncoder.encode(String(b));
     if (x.length !== y.length) return false;
     let diff = 0;
     for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
@@ -190,11 +264,11 @@ export function sanitizeCloseCode(code) {
  */
 export function closeReason(reason, max = 120) {
     const text = String(reason ?? '');
-    const bytes = enc.encode(text);
+    const bytes = textEncoder.encode(text);
     if (bytes.length <= max) return text;
     let end = max;
     while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--; // a continuation byte
-    return new TextDecoder().decode(bytes.subarray(0, end));
+    return textDecoder.decode(bytes.subarray(0, end));
 }
 
 // ---------------------------------------------------------------------------
@@ -206,17 +280,26 @@ export function closeReason(reason, max = 120) {
 // ---------------------------------------------------------------------------
 export const RELAY_AUDIENCE = 'alma-relay';
 
+let cachedVerifyKey = null; // { secret, key }
+async function relayVerifyKey(secret) {
+    const s = String(secret);
+    if (cachedVerifyKey?.secret === s) return cachedVerifyKey.key;
+    const key = await crypto.subtle.importKey('raw', textEncoder.encode(s), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    cachedVerifyKey = { secret: s, key };
+    return key;
+}
+
 /** Returns the token's claims if it is valid, unexpired and for this relay; else null. */
 export async function verifyRelayToken(token, secret) {
     try {
         const parts = String(token || '').split('.');
         if (parts.length !== 3) return null;
-        const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-        const ok = await crypto.subtle.verify('HMAC', key, b64urlDecode(parts[2]), enc.encode(`${parts[0]}.${parts[1]}`));
+        const key = await relayVerifyKey(secret);
+        const ok = await crypto.subtle.verify('HMAC', key, b64urlDecode(parts[2]), textEncoder.encode(`${parts[0]}.${parts[1]}`));
         if (!ok) return null;
-        const header = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
+        const header = JSON.parse(textDecoder.decode(b64urlDecode(parts[0])));
         if (header.alg !== 'HS256') return null;
-        const claims = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+        const claims = JSON.parse(textDecoder.decode(b64urlDecode(parts[1])));
         if (claims.aud !== RELAY_AUDIENCE) return null;
         // RFC 7519: the current time must be strictly before exp.
         if (typeof claims.exp === 'number' && claims.exp <= Math.floor(Date.now() / 1000)) return null;
@@ -263,6 +346,15 @@ export async function authorize(env, presented) {
 // answers 404) and throw when it is configured but the mint failed, so the
 // endpoint can answer 502 instead of a misleading 404.
 // ---------------------------------------------------------------------------
+let cachedTurnKey = null; // { secret, key }
+async function turnSignKey(secret) {
+    const s = String(secret);
+    if (cachedTurnKey?.secret === s) return cachedTurnKey.key;
+    const key = await crypto.subtle.importKey('raw', textEncoder.encode(s), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+    cachedTurnKey = { secret: s, key };
+    return key;
+}
+
 export async function turnCredentials(env, subject) {
     if (String(env.TURN_PROVIDER || 'coturn').toLowerCase() === 'cloudflare') return cloudflareTurnCredentials(env, subject);
     const urls = String(env.TURN_URLS || '')
@@ -275,8 +367,8 @@ export async function turnCredentials(env, subject) {
     // The id only feeds coturn's per-user quota; it is never the account itself.
     const id = (await sha256hex(String(subject || 'anon'))).slice(0, 12);
     const username = `${expiresAt}:${id}`;
-    const key = await crypto.subtle.importKey('raw', enc.encode(env.TURN_SECRET), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
-    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(username)));
+    const key = await turnSignKey(env.TURN_SECRET);
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, textEncoder.encode(username)));
     return { iceServers: [{ urls, username, credential: b64encode(mac) }], ttl, expiresAt };
 }
 

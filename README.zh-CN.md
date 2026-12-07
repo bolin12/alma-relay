@@ -94,7 +94,9 @@ npx github:yetone/alma-relay
 | `RESUME_GRACE_S` | 桌面端连接断开后，手机端连接等它[续接](docs/PROTOCOL.md#resume)多少秒。默认 30。 |
 | `STALL_TIMEOUT_S` | 手机端这么多秒读不走任何数据就断开（Node 版）；协议 2 的桌面端这么多秒不接收上传数据也会被断开（两个版本都有）。默认 60。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |
 | `RELAY_PROTOCOL` | 向桌面端提供的最高协议版本（默认 `3`）。设为 `2` 关闭[按流流控](docs/PROTOCOL.md#protocol-3)；设为 `1` 连[协议 2](docs/PROTOCOL.md#protocol-2)（流式上传、二进制帧）也关掉。 |
-| `LOCATION_HINT` | 仅 Cloudflare：指定隧道所在区域，例如 `apac`、`enam`、`weur`。默认会建在离桌面端近的地方；桌面端通过代理、离手机很远时，可以用它把隧道放到手机附近。改了之后，每台桌面端下次重连时会换到新区域的隧道；还没重连的，手机也照样找得到。 |
+| `LOCATION_HINT` | 仅 Cloudflare：指定隧道所在区域。设为 `auto` 会按 `request.cf` 将每台桌面端就近放入 `apac`、`enam`、`wnam`、`weur` 四个大区（同区 1 跳直达、跨区/迁移并行探测、跨区重连自动 `4000` 顶号）；也可设为固定值如 `apac`、`enam`、`weur`。修改后桌面端下次重连自动迁移，旧隧道仍可被手机找到。 |
+| `DEFAULT_LOCATION_HINT` | 仅 Cloudflare：`LOCATION_HINT=auto` 且缺少 `request.cf` 时的回退大区（默认 `apac`）。 |
+| `LEGACY_FALLBACK` | 仅 Cloudflare：设为 `0` 可在所有桌面端迁移完成后跳过对旧无前缀隧道的探测（默认 `1`）。 |
 | `TURN_URLS` / `TURN_SECRET` / `TURN_TTL` | 为手机实时查看桌面浏览器（WebRTC）签发 TURN 凭据。即 `TURN_PROVIDER=coturn`（默认）。 |
 | `TURN_PROVIDER` | `coturn`（默认）或 `cloudflare`——`/turn` 从哪个 TURN 服务签发凭据（见下文）。 |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | Cloudflare 的 TURN 密钥（控制台 → Calls），`TURN_PROVIDER=cloudflare` 时必填。 |

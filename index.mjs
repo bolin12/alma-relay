@@ -861,6 +861,7 @@ function refuseUpgrade(socket, status) {
 }
 
 server.on('upgrade', (req, socket, head) => {
+    socket.setNoDelay?.(true);
     const url = req.url || '';
     if (url === '/agent' || url.startsWith('/agent?')) {
         agentWss.handleUpgrade(req, socket, head, ws => handleAgent(ws));

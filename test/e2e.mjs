@@ -901,6 +901,62 @@ if (EDITION === 'cloudflare') {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 4b (Cloudflare edition): LOCATION_HINT=auto multi-region placement,
+// parallel cross-region discovery, cross-region 4000 takeover, legacy fallback
+// ---------------------------------------------------------------------------
+if (EDITION === 'cloudflare') {
+    const relay = await startRelay({ LOCATION_HINT: 'auto', DEFAULT_LOCATION_HINT: 'apac' }, { main: 'test/legacy-worker.mjs' });
+    try {
+        const health = await (await fetch(`${relay.origin}/healthz`)).json();
+        check(
+            'auto /healthz reports locationHint=auto and a valid macro-region',
+            health.locationHint === 'auto' && ['apac', 'enam', 'wnam', 'weur'].includes(health.region),
+            JSON.stringify(health)
+        );
+
+        const CODE = newCode();
+        // Desktop lands in `weur`; local wrangler dev simulates another region (`wnam` or fallback `apac`).
+        const eu = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=weur', proto: 3 });
+        check('auto agent registered reports its region (weur)', eu.registered.region === 'weur', JSON.stringify(eu.registered));
+        const res = await fetch(`${relay.origin}/c/${CODE}/api/echo`, { method: 'POST', body: 'hello-weur' });
+        const body = await res.json().catch(() => ({}));
+        check('phone discovers cross-region desktop over HTTP', res.status === 200 && body.body === 'hello-weur', `${res.status} ${JSON.stringify(body)}`);
+        const ws = await openPhoneSocket(`${relay.origin.replace(/^http/, 'ws')}/c/${CODE}/ws/hello`);
+        check('…and over WebSocket', await waitFor(() => ws.messages.includes('hello-from-desktop')));
+        const beforeStreamed = eu.stats.streamed;
+        const up = streamingUpload(`${relay.origin}/c/${CODE}/api/upload`, 4 * 1024 * 1024);
+        const upRes = await up.response;
+        check(
+            '…and with a 4 MB streamed upload',
+            upRes.status === 200 && JSON.parse(upRes.body).sha === up.sha && eu.stats.streamed === beforeStreamed + 1,
+            `${upRes.status} ${upRes.body} streamed=${eu.stats.streamed}`
+        );
+
+        // Cross-region takeover: desktop reconnects in `wnam`; old `weur` socket is evicted with 4000.
+        const us = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=wnam', proto: 3 });
+        check('second agent registers in wnam', us.registered.region === 'wnam', JSON.stringify(us.registered));
+        check('cross-region takeover evicts old weur agent with 4000', await waitFor(() => eu.closed?.code === 4000, 5000), JSON.stringify(eu.closed));
+        ws.close();
+        const afterMove = await fetch(`${relay.origin}/c/${CODE}/api/health`);
+        check('phone reaches desktop in new region after eviction', afterMove.status === 200, `status=${afterMove.status}`);
+        us.close();
+        await sleep(200);
+
+        // Legacy un-hinted desktop remains reachable under auto mode.
+        const CODE2 = newCode();
+        const legacy = await connected({ relay: relay.origin, code: CODE2, agentQuery: '&legacy=1', proto: 2 });
+        const legRes = await fetch(`${relay.origin}/c/${CODE2}/api/health`);
+        check('auto mode still reaches legacy un-hinted desktop', legRes.status === 200, `status=${legRes.status}`);
+        legacy.close();
+    } catch (e) {
+        check('suite: auto multi-region', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Suite 1.9 (Cloudflare edition): one desktop's concurrent requests are
 // capped, like the Node edition's MAX_REQUESTS_PER_AGENT
 // ---------------------------------------------------------------------------
