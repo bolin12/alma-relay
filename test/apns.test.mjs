@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ApnsSigner, SharedApnsToken, TOKEN_TTL_MS, apnsRequestHeaders, sendWithFetch } from '../apns.mjs';
+import { ApnsSigner, SharedApnsToken, TOKEN_TTL_MS, apnsRequestHeaders, sendWithFetch, validateNotification } from '../apns.mjs';
 
 test('an alert goes to the app topic', () => {
     const h = apnsRequestHeaders('jwt', 'me.yetone.alma', { collapseId: 'x' });
@@ -120,4 +120,14 @@ test('an expired token that stays rejected is not retried twice', async () => {
     );
     assert.equal(calls, 2);
     assert.deepEqual(results, [{ token: 'a'.repeat(64), status: 403, reason: 'ExpiredProviderToken' }]);
+});
+
+test('the payload limit is bytes, the way Apple counts it', () => {
+    const n = payload => ({ token: 'a'.repeat(64), environment: 'production', payload });
+    // 1400 CJK characters: 1420 UTF-16 units, 4220 UTF-8 bytes.
+    const cjk = { aps: { alert: '中'.repeat(1400) } };
+    assert.ok(JSON.stringify(cjk).length < 4096, 'the old check counted units, not bytes');
+    assert.equal(validateNotification(n(cjk)), 'PayloadTooLarge');
+    assert.equal(validateNotification(n({ aps: { alert: 'x'.repeat(4080) } })), 'PayloadTooLarge');
+    assert.equal(validateNotification(n({ aps: { alert: '中'.repeat(1000) } })), null);
 });

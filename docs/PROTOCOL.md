@@ -43,7 +43,7 @@ binary frames and streams request bodies.
 | both | `{t:'wmsg', id, s}` / `{t:'wmsg', id, b}` | Text / binary message. |
 | both | `{t:'wclose', id, code?, reason?}` | Close one bridged socket. A reason too long for a close frame (123 bytes) is cut. |
 | agent → relay | `{t:'push', id, notifications:[{token, environment, platform?, collapseId?, pushType?, priority?, payload}]}` | Ask the relay to deliver notifications. `platform: 'android'` goes to FCM (`payload: {data:{...}}`, a data-only message); anything else goes to APNs. `pushType: 'liveactivity'` sends a Live Activity update (to `<topic>.push-type.liveactivity`); `priority: 5` sends it at low priority. |
-| relay → agent | `{t:'pushed', id, results:[{token, status, reason?}]}` / `{t:'pushed', id, unsupported:true}` | Per-token outcome in frame order, or "this relay has neither an APNs nor an FCM key". A notification for a platform whose key the relay lacks comes back `{status: 0, reason: 'ApnsUnsupported' | 'FcmUnsupported'}`. |
+| relay → agent | `{t:'pushed', id, results:[{token, status, reason?}]}` / `{t:'pushed', id, unsupported:true}` | Per-token outcome in frame order, or "this relay has neither an APNs nor an FCM key". A notification for a platform whose key the relay lacks comes back `{status: 0, reason: 'ApnsUnsupported' | 'FcmUnsupported'}`. A frame with more notifications than one batch holds (64) still gets an outcome for every one of them; the ones past the batch come back `{status: 0, reason: 'BatchTooLarge'}`. |
 
 In protocol 2 the desktop may also send `hchunk` and `wmsg` as binary frames,
 and the relay sends phone WebSocket messages that way; see below.
@@ -176,6 +176,33 @@ one, never all at once.
   a Cloudflare Durable Object evicted meanwhile forgets the queue). The relay
   cannot tell; the layer above must. Alma's end-to-end encryption numbers
   every message and drops a bridged socket that misses one.
+
+## End-to-end sessions
+
+The relay parses none of what follows: the handshake and the sealed frames of
+an `alma-relay-e2e/v1` session ride inside a bridged WebSocket as opaque
+bytes. The rules below are for whoever implements the receiving end — they
+live here because the wire alone does not enforce them. The relay is the
+party E2E protects against, so a compromised one can replay, reorder or drop
+frames of an established session; nothing reaches past it into the next
+session, because every handshake derives fresh keys (#2).
+
+- Each direction has its own 64-bit frame counter, starting at 0. The sender
+  builds the AES-GCM IV for frame `n` as `4 zero bytes || n` (big-endian) and
+  prepends it to the ciphertext.
+- The receiver keeps a replay window per direction (the highest counter
+  accepted and which of the ones just below it it has seen). A frame whose
+  counter it has already accepted, or that is older than the window, is
+  dropped unread: its contents are never acted on, so a replayed `hreq`,
+  `wopen` or `wmsg` dies at the session layer and those ids need no separate
+  replay guard.
+- A gap is not an error. Frames in flight when an agent socket drops are lost
+  (see Resume), and a desktop that sealed two frames concurrently may have
+  sent them out of order; the layer above must already cope with a missing
+  frame.
+- Dropping such a frame does not end the session, so a replay costs the
+  relay nothing it can use.
+
 
 ## HTTP endpoints
 

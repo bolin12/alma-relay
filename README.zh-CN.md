@@ -87,7 +87,7 @@ npx github:yetone/alma-relay
 | `MAX_BODY_MB` | 请求体上限，单位 MB（Node 版默认 128；Cloudflare 版对协议 2 的桌面端默认 100，对旧桌面端固定为 24）。 |
 | `MAX_BUFFERED_MB` | Node 版：同时缓存在内存里的请求体总量上限，单位 MB（默认 512），超出返回 `503`。发给协议 2 桌面端的请求体是流式转发的，不计入。 |
 | `MAX_AGENTS` | Node 版：同时在线的桌面端上限（默认 10000）。 |
-| `MAX_REQUESTS_PER_AGENT` / `MAX_SOCKETS_PER_AGENT` | Node 版：每台桌面端的并发 HTTP 请求 / WebSocket 上限（默认各 256）。 |
+| `MAX_REQUESTS_PER_AGENT` / `MAX_SOCKETS_PER_AGENT` | 每台桌面端的并发 HTTP 请求 / 已桥接的 WebSocket 上限（默认各 256）。两个版本都会执行这两个上限，超出时返回 `503`。 |
 | `MAX_CONNECTIONS` | Node 版：进程的 TCP 连接上限（默认不限）。 |
 | `FLOW_STREAM_WINDOW_KB` | 协议 3 的桌面端：每条流最多领先 relay 多少 KB（默认 1024）。这样慢的手机只会拖住自己那条流。见[协议 3](docs/PROTOCOL.md#protocol-3)。 |
 | `FLOW_HIGH_WATER_MB` / `FLOW_LOW_WATER_MB` | Node 版：某个手机端积压到这么多 MB 时暂停读取对应桌面端，降到低水位以下再恢复。默认 8 / 1。对协议 3 的桌面端只是兜底。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |
