@@ -89,7 +89,7 @@ npx github:yetone/alma-relay
 | `MAX_AGENTS` | Node 版：同时在线的桌面端上限（默认 10000）。 |
 | `MAX_REQUESTS_PER_AGENT` / `MAX_SOCKETS_PER_AGENT` | 每台桌面端的并发 HTTP 请求 / 已桥接的 WebSocket 上限（默认各 256）。两个版本都会执行这两个上限，超出时返回 `503`。 |
 | `MAX_CONNECTIONS` | Node 版：进程的 TCP 连接上限（默认不限）。 |
-| `FLOW_STREAM_WINDOW_KB` | 协议 3 的桌面端：每条流最多领先 relay 多少 KB（默认 1024）。这样慢的手机只会拖住自己那条流。见[协议 3](docs/PROTOCOL.md#protocol-3)。 |
+| `FLOW_STREAM_WINDOW_KB` | 协议 3 的桌面端：每条流最多领先 relay 多少 KB（默认 `1024`）。高延迟链路可调大（如 `16384`），ack 立即发送阈值会自动按窗口扩展至最高 `512 KiB`。见[协议 3](docs/PROTOCOL.md#protocol-3)。 |
 | `FLOW_HIGH_WATER_MB` / `FLOW_LOW_WATER_MB` | Node 版：某个手机端积压到这么多 MB 时暂停读取对应桌面端，降到低水位以下再恢复。默认 8 / 1。对协议 3 的桌面端只是兜底。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |
 | `RESUME_GRACE_S` | 桌面端连接断开后，手机端连接等它[续接](docs/PROTOCOL.md#resume)多少秒。默认 30。 |
 | `STALL_TIMEOUT_S` | 手机端这么多秒读不走任何数据就断开（Node 版）；协议 2 的桌面端这么多秒不接收上传数据也会被断开（两个版本都有）。默认 60。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |
@@ -100,6 +100,7 @@ npx github:yetone/alma-relay
 | `TURN_URLS` / `TURN_SECRET` / `TURN_TTL` | 为手机实时查看桌面浏览器（WebRTC）签发 TURN 凭据。即 `TURN_PROVIDER=coturn`（默认）。 |
 | `TURN_PROVIDER` | `coturn`（默认）或 `cloudflare`——`/turn` 从哪个 TURN 服务签发凭据（见下文）。 |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | Cloudflare 的 TURN 密钥（控制台 → Calls），`TURN_PROVIDER=cloudflare` 时必填。 |
+| `TURN_CACHE_S` | `TURN_PROVIDER=cloudflare` 时单个 isolate 内的凭据缓存秒数（默认 `600`，上限 `TURN_TTL / 2`；设为 `0` 关闭）。 |
 | `TURN_API_URL` | 覆盖 Cloudflare 凭据 API 的地址。仅供测试使用，平时不要设置。 |
 | `APNS_KEY_FILE` 或 `APNS_KEY`，以及 `APNS_KEY_ID`、`APNS_TEAM_ID`、`APNS_TOPIC` | 手机通知（见下文）。 |
 | `FCM_SERVICE_ACCOUNT_FILE` 或 `FCM_SERVICE_ACCOUNT` | 通过 Firebase 给 Android 手机发通知（见下文）。 |

@@ -28,7 +28,7 @@ import {
     apnsHost,
     apnsRequestHeaders,
     clampBatch,
-    validateNotification,
+    prepareNotification,
     resultFromResponse,
     isExpiredProviderToken,
 } from './apns.mjs';
@@ -39,11 +39,15 @@ import {
     BODY_SLICE,
     BODY_WINDOW,
     VERSION,
+    ackEagerForWindow,
     authorize,
     bearerOf,
     closeReason,
     decodeBinary,
     encodeBinary,
+    encodeBinaryPre,
+    encodeId,
+    formatAck,
     isTokenHash,
     negotiateProtocol,
     parseClientPath,
@@ -161,61 +165,134 @@ try {
     console.error('[relay] FCM service account misconfigured:', err instanceof Error ? err.message : err);
 }
 
-/** One notification over a fresh HTTP/2 session (Node's fetch is HTTP/1.1 only). */
+// Persistent HTTP/2 connection pool to APNs (one multiplexed session per host).
+// Reusing TCP+TLS+H2 sessions & multiplexing streams turns a 64-device push
+// batch from 64 serial handshakes (~9.6s) into a single RTT (~50-100ms).
+const APNS_IDLE_MS = 60_000;
+const apnsSessions = new Map(); // host -> { session, timer }
+let apnsVerifiedToken = null;
+
+function getApnsSession(host) {
+    const existing = apnsSessions.get(host);
+    if (existing && !existing.session.closed && !existing.session.destroyed) {
+        existing.timer?.refresh?.();
+        return existing.session;
+    }
+    const session = http2Connect(`https://${host}`);
+    const entry = { session, timer: null };
+    const drop = () => {
+        clearTimeout(entry.timer);
+        if (apnsSessions.get(host) === entry) apnsSessions.delete(host);
+    };
+    entry.timer = setTimeout(() => {
+        drop();
+        try {
+            session.close();
+        } catch {}
+    }, APNS_IDLE_MS);
+    entry.timer.unref?.();
+    session.on('goaway', drop);
+    session.on('close', drop);
+    session.on('error', drop);
+    apnsSessions.set(host, entry);
+    return session;
+}
+
+function closeApnsSessions() {
+    for (const [, entry] of apnsSessions) {
+        clearTimeout(entry.timer);
+        try {
+            entry.session.close();
+        } catch {}
+    }
+    apnsSessions.clear();
+}
+
+/** One notification multiplexed onto a persistent HTTP/2 session per host. */
 function apnsPostHttp2(host, path, headers, body) {
     return new Promise((resolve, reject) => {
-        const session = http2Connect(`https://${host}`);
-        const finish = fn => value => {
-            session.close();
-            fn(value);
+        const session = getApnsSession(host);
+        let settled = false;
+        const done = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            fn(val);
         };
-        session.on('error', finish(reject));
-        const req = session.request({ ...headers, [http2Constants.HTTP2_HEADER_METHOD]: 'POST', [http2Constants.HTTP2_HEADER_PATH]: path });
+        let req;
+        try {
+            req = session.request({ ...headers, [http2Constants.HTTP2_HEADER_METHOD]: 'POST', [http2Constants.HTTP2_HEADER_PATH]: path });
+        } catch (err) {
+            apnsSessions.delete(host);
+            return done(reject, err);
+        }
         let status = 0;
         const chunks = [];
         req.on('response', h => {
             status = Number(h[http2Constants.HTTP2_HEADER_STATUS] || 0);
         });
         req.on('data', c => chunks.push(c));
-        req.on(
-            'end',
-            finish(() => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }))
-        );
-        req.on('error', finish(reject));
-        req.setTimeout(15_000, () => req.close(http2Constants.NGHTTP2_CANCEL));
+        req.on('end', () => done(resolve, { status, body: chunks.length ? Buffer.concat(chunks).toString('utf8') : '' }));
+        req.on('error', err => done(reject, err));
+        req.on('close', () => {
+            if (status > 0 && req.rstCode === http2Constants.NGHTTP2_NO_ERROR) {
+                done(resolve, { status, body: chunks.length ? Buffer.concat(chunks).toString('utf8') : '' });
+            } else {
+                done(reject, new Error(req.rstCode ? `APNs stream reset (${req.rstCode})` : 'APNs stream closed'));
+            }
+        });
+        req.setTimeout(15_000, () => {
+            req.close(http2Constants.NGHTTP2_CANCEL);
+            done(reject, new Error('APNs request timed out'));
+        });
         req.end(body);
     });
 }
 
 async function sendPushBatch(notifications) {
-    const results = [];
-    for (const n of clampBatch(notifications)) {
-        const invalid = validateNotification(n);
-        if (invalid) {
-            results.push({ token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: invalid });
-            continue;
-        }
+    const batch = clampBatch(notifications);
+    const prepared = batch.map(n => ({ n, ...prepareNotification(n) }));
+    const results = new Array(batch.length);
+
+    const deliverOne = async (item, authOverride) => {
+        const { n, error, body } = item;
+        if (error) return { token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: error };
         try {
+            const host = apnsHost(n.environment);
+            const path = `/3/device/${n.token}`;
             const post = async auth => {
-                const { status, body } = await apnsPostHttp2(
-                    apnsHost(n.environment),
-                    `/3/device/${n.token}`,
-                    apnsRequestHeaders(auth, APNS_TOPIC, n),
-                    JSON.stringify(n.payload)
-                );
-                return resultFromResponse(status, body);
+                const { status, body: resBody } = await apnsPostHttp2(host, path, apnsRequestHeaders(auth, APNS_TOPIC, n), body);
+                return resultFromResponse(status, resBody);
             };
-            // One token for the whole relay, reused for TOKEN_TTL_MS (apns.mjs);
-            // an expired one is replaced once and the notification resent.
-            const auth = await apnsSigner.token();
+            let auth = authOverride ?? (await apnsSigner.token());
             let result = await post(auth);
-            if (isExpiredProviderToken(result)) result = await post(await apnsSigner.refresh(auth));
-            results.push({ token: n.token, ...result });
+            if (isExpiredProviderToken(result)) {
+                auth = await apnsSigner.refresh(auth);
+                result = await post(auth);
+            }
+            if (!isExpiredProviderToken(result) && result.status > 0) apnsVerifiedToken = auth;
+            return { token: n.token, ...result };
         } catch (err) {
-            results.push({ token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) });
+            return { token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) };
         }
+    };
+
+    const firstValidIdx = prepared.findIndex(p => !p.error);
+    if (firstValidIdx === -1) {
+        return prepared.map(p => ({ token: typeof p.n?.token === 'string' ? p.n.token : '', status: 400, reason: p.error }));
     }
-    return results;
+    const currentAuth = await apnsSigner.token();
+    if (apnsVerifiedToken !== currentAuth && prepared.length > 1) {
+        results[firstValidIdx] = await deliverOne(prepared[firstValidIdx], currentAuth);
+        const freshAuth = await apnsSigner.token();
+        await Promise.all(
+            prepared.map(async (item, idx) => {
+                if (idx === firstValidIdx) return;
+                results[idx] = await deliverOne(item, freshAuth);
+            })
+        );
+        return results;
+    }
+    return Promise.all(prepared.map(item => deliverOne(item, currentAuth)));
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +329,7 @@ class Agent {
         this.sinks = new Map();
         /** phone WebSockets and uploads paused until the agent socket drains */
         this.waiting = new Set();
+        this.drainArmed = false;
         this.paused = false;
         /** when this pause began, the last unsolicited pong, the sink that caused it, and whether it was logged */
         this.pause = null;
@@ -261,7 +339,7 @@ class Agent {
         // and the agent socket is not paused for it (`congested` stays as a
         // safety net for a desktop that ignores its window, and sits above
         // the window so it never fires on a conforming one).
-        this.acks = proto >= 3 ? new AckBatcher((id, n) => this.send({ t: 'ack', id, n })) : null;
+        this.acks = proto >= 3 ? new AckBatcher((id, n) => this.sendRaw(formatAck(id, n)), { eager: ackEagerForWindow(STREAM_WINDOW) }) : null;
         /** key -> {n, since, last, gone, progress, kill}: protocol-3 bytes handed to a phone sink, not yet written out */
         this.owed = new Map();
         this.stallTimer = null;
@@ -348,6 +426,12 @@ class Agent {
         } catch {}
     }
 
+    sendRaw(raw) {
+        if (this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(raw);
+        }
+    }
+
     send(frame) {
         if (this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify(frame));
@@ -361,10 +445,22 @@ class Agent {
         }
     }
 
+    /** A binary frame using pre-encoded stream id bytes (zero per-frame id scan). */
+    sendBinaryPre(kind, idBytes, payload) {
+        if (this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(encodeBinaryPre(kind, idBytes, payload));
+        }
+    }
+
     /** A phone WebSocket message, in the form this desktop speaks. */
-    sendWs(id, data, isBinary) {
-        if (this.proto >= 2) this.sendBinary(isBinary ? BIN.WBIN : BIN.WTEXT, id, data);
-        else this.send(isBinary ? { t: 'wmsg', id, b: Buffer.from(data).toString('base64') } : { t: 'wmsg', id, s: data.toString() });
+    sendWs(id, data, isBinary, idBytes) {
+        if (this.proto >= 2) {
+            const kind = isBinary ? BIN.WBIN : BIN.WTEXT;
+            if (idBytes) this.sendBinaryPre(kind, idBytes, data);
+            else this.sendBinary(kind, id, data);
+        } else {
+            this.send(isBinary ? { t: 'wmsg', id, b: Buffer.from(data).toString('base64') } : { t: 'wmsg', id, s: data.toString() });
+        }
     }
 
     id(prefix) {
@@ -390,11 +486,23 @@ class Agent {
         this.startFlow();
     }
 
-    /** Pause a phone socket or upload while the agent socket is backed up. */
+    /** Pause a phone socket or upload while the agent socket is backed up; wake immediately on TCP drain. */
     throttle(source) {
         if (this.ws.bufferedAmount <= HIGH_WATER || this.waiting.has(source)) return;
         source.pause();
         this.waiting.add(source);
+        const sock = this.ws._socket;
+        if (!this.drainArmed && sock && typeof sock.once === 'function') {
+            this.drainArmed = true;
+            sock.once('drain', () => {
+                this.drainArmed = false;
+                if (this.waiting.size && (this.ws.bufferedAmount < LOW_WATER || this.ws.readyState !== WebSocket.OPEN)) {
+                    for (const s of this.waiting) s.resume();
+                    this.waiting.clear();
+                    if (!this.sinks.size) this.stopFlow();
+                }
+            });
+        }
         this.startFlow();
     }
 
@@ -808,6 +916,7 @@ function streamRequest(agent, req, res, path) {
     }
 
     const upload = new Upload(req, () => fail(504, 'Desktop stopped reading the request body'), () => agent.paused);
+    const idBytes = encodeId(id);
     entry.upload = upload;
     let size = 0;
     req.on('data', chunk => {
@@ -827,7 +936,7 @@ function streamRequest(agent, req, res, path) {
             return;
         }
         for (let offset = 0; offset < chunk.length; offset += BODY_SLICE) {
-            agent.sendBinary(BIN.HBODY, id, chunk.subarray(offset, offset + BODY_SLICE));
+            agent.sendBinaryPre(BIN.HBODY, idBytes, chunk.subarray(offset, offset + BODY_SLICE));
         }
         upload.spend(chunk.length);
         agent.throttle(upload);
@@ -1062,7 +1171,7 @@ function handleAgent(ws) {
                     return;
                 }
                 bridge.opened = true;
-                for (const queued of bridge.queue) agent.sendWs(frame.id, queued.data, queued.isBinary);
+                for (const queued of bridge.queue) agent.sendWs(frame.id, queued.data, queued.isBinary, bridge.idBytes);
                 bridge.queue = [];
                 bridge.queued = 0;
                 agent.throttle(bridge.client);
@@ -1182,8 +1291,9 @@ function sendToPhone(agent, id, data, isBinary) {
 
 function handleClientSocket(clientWs, firstAgent, path) {
     const id = firstAgent.id('w');
+    const idBytes = encodeId(id);
     // `bridge.agent` changes when the desktop resumes on a new agent socket.
-    const bridge = { client: clientWs, agent: firstAgent, opened: false, queue: [], queued: 0, parked: null, parkedBytes: 0 };
+    const bridge = { client: clientWs, agent: firstAgent, idBytes, opened: false, queue: [], queued: 0, parked: null, parkedBytes: 0 };
     firstAgent.sockets.set(id, bridge);
     firstAgent.send({ t: 'wopen', id, path });
 
@@ -1207,7 +1317,7 @@ function handleClientSocket(clientWs, firstAgent, path) {
                 clientWs.close(1009, 'Message too large for protocol 1');
                 return;
             }
-            agent.sendWs(id, data, isBinary);
+            agent.sendWs(id, data, isBinary, idBytes);
             agent.throttle(clientWs);
             return;
         }
@@ -1258,6 +1368,7 @@ server.listen(PORT, HOST, () => {
 for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {
         clearInterval(pinger);
+        closeApnsSessions();
         for (const agent of agents.values()) {
             agent.destroy('Relay shutting down');
             try {

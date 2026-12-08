@@ -125,7 +125,7 @@ settings) on Cloudflare. All of them are optional.
 | `MAX_AGENTS` | Node: most desktops at once (`10000`). |
 | `MAX_REQUESTS_PER_AGENT` / `MAX_SOCKETS_PER_AGENT` | Concurrent HTTP requests / bridged WebSockets per desktop (`256` each). Both editions apply both caps and refuse with `503`. |
 | `MAX_CONNECTIONS` | Node: TCP connection cap for the process (unset: no cap). |
-| `FLOW_STREAM_WINDOW_KB` | Protocol-3 desktops: how many KB of one stream a desktop may send ahead of the relay (`1024`). A slow phone then holds back only its own stream. See [protocol 3](docs/PROTOCOL.md#protocol-3). |
+| `FLOW_STREAM_WINDOW_KB` | Protocol-3 desktops: how many KB of one stream a desktop may send ahead of the relay (`1024`). Raise (e.g. `16384`) on high-RTT links; the ack eager threshold auto-scales up to `512 KiB`. See [protocol 3](docs/PROTOCOL.md#protocol-3). |
 | `FLOW_HIGH_WATER_MB` / `FLOW_LOW_WATER_MB` | Node: stop reading a desktop once one of its phones has this much queued, and read again below the low mark (`8` / `1`). A safety net for protocol-3 desktops. See [flow control](docs/PROTOCOL.md#flow-control-node-edition). |
 | `STALL_TIMEOUT_S` | Cut off a phone that reads nothing for this many seconds (Node), or a protocol-2 desktop that takes in none of an upload (both editions) (`60`). See [flow control](docs/PROTOCOL.md#flow-control-node-edition). |
 | `RESUME_GRACE_S` | How long phone sockets wait for a desktop whose connection dropped to [resume](docs/PROTOCOL.md#resume) (`30`). |
@@ -136,6 +136,7 @@ settings) on Cloudflare. All of them are optional.
 | `TURN_URLS` / `TURN_SECRET` / `TURN_TTL` | Serve TURN credentials for the phone's live view of the desktop browser (WebRTC). `TURN_PROVIDER=coturn` (the default). |
 | `TURN_PROVIDER` | `coturn` (default) or `cloudflare` — which TURN service `/turn` mints credentials from (see below). |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | A Cloudflare TURN key (dashboard → Calls), needed when `TURN_PROVIDER=cloudflare`. |
+| `TURN_CACHE_S` | Isolate cache TTL in seconds for `TURN_PROVIDER=cloudflare` credentials (default `600`, capped at `TURN_TTL / 2`; set `0` to disable). |
 | `TURN_API_URL` | Override the Cloudflare credentials API base. For tests; leave it unset otherwise. |
 | `APNS_KEY_FILE` or `APNS_KEY`, plus `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC` | Phone notifications (see below). |
 | `FCM_SERVICE_ACCOUNT_FILE` or `FCM_SERVICE_ACCOUNT` | Android phone notifications through Firebase (see below). |

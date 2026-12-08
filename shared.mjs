@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.7.0';
+export const VERSION = '1.8.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -56,12 +56,33 @@ export function streamWindow(kb) {
 }
 
 /**
+ * Scales the eager ack threshold with the advertised window (1/8 window,
+ * clamped to [64 KiB, 512 KiB]). Keeps 64 KiB at the default 1 MiB window and
+ * cuts ack JSON control frames up to 8x on 16 MiB high-RTT windows.
+ */
+export function ackEagerForWindow(windowBytes) {
+    const w = Number(windowBytes);
+    if (!Number.isFinite(w) || w <= STREAM_WINDOW) return ACK_EAGER;
+    return Math.max(ACK_EAGER, Math.min(512 * 1024, Math.floor(w / 8)));
+}
+
+const SIMPLE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Fast serializer for `{t:"ack",id,n}` without temporary object or JSON.stringify. */
+export function formatAck(id, n) {
+    const s = String(id);
+    return SIMPLE_ID.test(s) ? `{"t":"ack","id":"${s}","n":${n}}` : JSON.stringify({ t: 'ack', id: s, n });
+}
+
+/**
  * Protocol 3 acknowledgements, coalesced per stream: `send(id, n)` goes out
- * once a stream has ACK_EAGER bytes owed, or ACK_DELAY_MS after the first.
+ * once a stream has `eager` bytes owed, or `delayMs` after the first.
  */
 export class AckBatcher {
-    constructor(send) {
+    constructor(send, { eager = ACK_EAGER, delayMs = ACK_DELAY_MS } = {}) {
         this.send = send;
+        this.eager = eager > 0 ? eager : ACK_EAGER;
+        this.delayMs = delayMs >= 0 ? delayMs : ACK_DELAY_MS;
         this.owed = new Map();
         this.timer = null;
     }
@@ -69,13 +90,13 @@ export class AckBatcher {
     add(id, n) {
         if (!(n > 0)) return;
         const total = (this.owed.get(id) || 0) + n;
-        if (total >= ACK_EAGER) {
+        if (total >= this.eager) {
             this.owed.delete(id);
             this.send(id, total);
             return;
         }
         this.owed.set(id, total);
-        this.timer ??= setTimeout(() => this.flush(), ACK_DELAY_MS);
+        this.timer ??= setTimeout(() => this.flush(), this.delayMs);
     }
 
     flush() {
@@ -93,11 +114,43 @@ export class AckBatcher {
     }
 }
 
-const textEncoder = new TextEncoder();
+export const textEncoder = new TextEncoder();
 export const textDecoder = new TextDecoder();
+
+const HAS_NODE_BUFFER = typeof globalThis.Buffer === 'function' && typeof globalThis.Buffer.allocUnsafe === 'function';
+const HAS_UINT8_TO_B64 = typeof Uint8Array.prototype.toBase64 === 'function';
+const HAS_UINT8_FROM_B64 = typeof Uint8Array.fromBase64 === 'function';
+
+/**
+ * Allocates `len` bytes that the caller guarantees to completely overwrite
+ * before exposing (avoids full-frame memset(0) on Node for 64-256 KiB frames).
+ */
+function allocFrame(len) {
+    return HAS_NODE_BUFFER ? globalThis.Buffer.allocUnsafe(len) : new Uint8Array(len);
+}
 
 /** Precomputed byte -> two-char lowercase hex lookup (avoids per-byte arrays in sha256hex). */
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+/** Pre-encode a stream id once per bridged socket or streamed upload. */
+export function encodeId(id) {
+    const idStr = String(id);
+    const idBytes = textEncoder.encode(idStr);
+    if (idBytes.length > 255) throw new Error('frame id too long');
+    return idBytes;
+}
+
+/** Zero-scan binary frame encoder using pre-encoded `idBytes` from `encodeId`. */
+export function encodeBinaryPre(kind, idBytes, payload) {
+    const idLen = idBytes.byteLength;
+    const bytes = typeof payload === 'string' ? textEncoder.encode(payload) : payload;
+    const out = allocFrame(2 + idLen + bytes.byteLength);
+    out[0] = kind;
+    out[1] = idLen;
+    out.set(idBytes, 2);
+    out.set(bytes, 2 + idLen);
+    return out;
+}
 
 /** `[kind:u8][idLength:u8][id:utf8][payload]` */
 export function encodeBinary(kind, id, payload) {
@@ -115,22 +168,22 @@ export function encodeBinary(kind, id, payload) {
     }
     if (ascii) {
         const idLen = idStr.length;
-        const out = new Uint8Array(2 + idLen + bytes.length);
+        const out = allocFrame(2 + idLen + bytes.byteLength);
         out[0] = kind;
         out[1] = idLen;
         for (let i = 0; i < idLen; i++) out[2 + i] = idStr.charCodeAt(i);
         out.set(bytes, 2 + idLen);
         return out;
     }
-    const idBytes = textEncoder.encode(idStr);
-    if (idBytes.length > 255) throw new Error('frame id too long');
-    const out = new Uint8Array(2 + idBytes.length + bytes.length);
-    out[0] = kind;
-    out[1] = idBytes.length;
-    out.set(idBytes, 2);
-    out.set(bytes, 2 + idBytes.length);
-    return out;
+    return encodeBinaryPre(kind, encodeId(idStr), bytes);
 }
+
+// Single-slot last-stream-id cache: E2E mode multiplexes every request over one
+// persistent `/__alma_e2e__` socket, so ~99.9% of consecutive frames share the
+// exact same stream id bytes — hitting this cache avoids any string allocation.
+const lastDecodedIdBytes = new Uint8Array(256);
+let lastDecodedIdLen = -1;
+let lastDecodedIdStr = '';
 
 /** -> {kind, id, data} (data is a view into `bytes`), or null if malformed. */
 export function decodeBinary(bytes) {
@@ -139,6 +192,16 @@ export function decodeBinary(bytes) {
     const idLen = view[1];
     const dataOff = 2 + idLen;
     if (view.length < dataOff) return null;
+    if (idLen === lastDecodedIdLen) {
+        let same = true;
+        for (let i = 0; i < idLen; i++) {
+            if (view[2 + i] !== lastDecodedIdBytes[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return { kind: view[0], id: lastDecodedIdStr, data: view.subarray(dataOff) };
+    }
     let id = '';
     let ascii = true;
     for (let i = 2; i < dataOff; i++) {
@@ -150,6 +213,9 @@ export function decodeBinary(bytes) {
         id += String.fromCharCode(c);
     }
     if (!ascii) id = textDecoder.decode(view.subarray(2, dataOff));
+    for (let i = 0; i < idLen; i++) lastDecodedIdBytes[i] = view[2 + i];
+    lastDecodedIdLen = idLen;
+    lastDecodedIdStr = id;
     return { kind: view[0], id, data: view.subarray(dataOff) };
 }
 
@@ -209,22 +275,43 @@ export async function sha256hex(text) {
     return hex;
 }
 
+const NON_B64 = /[^A-Za-z0-9+/=]/;
+const NON_B64_GLOBAL = /[^A-Za-z0-9+/=]/g;
+
+/** Native C++/SIMD base64 encoding when available (Node Buffer or TC39 Uint8Array.toBase64). */
 export function b64encode(bytes) {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (HAS_NODE_BUFFER) {
+        return globalThis.Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('base64');
+    }
+    if (HAS_UINT8_TO_B64) {
+        return view.toBase64();
+    }
     let binary = '';
     const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    for (let i = 0; i < view.length; i += chunk) {
+        binary += String.fromCharCode(...view.subarray(i, i + chunk));
     }
     return btoa(binary);
 }
 
+/** Native C++/SIMD base64 decoding; never throws on malformed wire input. */
 export function b64decode(text) {
-    // Node's Buffer.from(b, 'base64') skips characters outside the alphabet
-    // instead of failing, so a malformed frame must not throw here either -
-    // on the wire that would take down the whole message handler.
+    const raw = String(text);
+    if (HAS_NODE_BUFFER) {
+        // Node's Buffer.from(s, 'base64') natively skips non-alphabet characters in C++ SIMD.
+        return globalThis.Buffer.from(raw, 'base64');
+    }
+    if (HAS_UINT8_FROM_B64) {
+        try {
+            return Uint8Array.fromBase64(NON_B64.test(raw) ? raw.replace(NON_B64_GLOBAL, '') : raw);
+        } catch {
+            // Fall through to permissive atob behavior for truncated/unpadded malformed frames.
+        }
+    }
     let binary;
     try {
-        binary = atob(String(text).replace(/[^A-Za-z0-9+/=]/g, ''));
+        binary = atob(NON_B64.test(raw) ? raw.replace(NON_B64_GLOBAL, '') : raw);
     } catch {
         binary = ''; // same as Node for input that decodes to nothing
     }
@@ -379,6 +466,19 @@ export async function turnCredentials(env, subject) {
  * without a ttl, so the relay adds the one it asked for. TURN_API_URL only
  * exists for tests, which point it at a local stand-in.
  */
+const TURN_CACHE_MAX = 2048;
+const cfTurnCache = new Map(); // cacheKey -> { result, cacheUntil }
+
+function turnCacheSeconds(env, ttl) {
+    if (env.TURN_CACHE_S !== undefined && env.TURN_CACHE_S !== '') {
+        const n = Number(env.TURN_CACHE_S);
+        return Number.isFinite(n) && n >= 0 ? Math.min(n, Math.floor(ttl / 2)) : 0;
+    }
+    // TURN_API_URL is only used by loopback tests (which toggle failures immediately).
+    if (env.TURN_API_URL) return 0;
+    return Math.min(600, Math.floor(ttl / 2));
+}
+
 async function cloudflareTurnCredentials(env, subject) {
     const keyId = String(env.TURN_KEY_ID || '');
     const token = String(env.TURN_KEY_API_TOKEN || '');
@@ -388,6 +488,16 @@ async function cloudflareTurnCredentials(env, subject) {
     // credential in Cloudflare's analytics, it is never the account itself.
     const id = (await sha256hex(String(subject || 'anon'))).slice(0, 12);
     const base = String(env.TURN_API_URL || 'https://rtc.live.cloudflare.com').replace(/\/+$/, '');
+    const cacheSec = turnCacheSeconds(env, ttl);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cacheKey = cacheSec > 0 ? `${keyId}\0${base}\0${ttl}\0${id}` : '';
+    if (cacheKey) {
+        const hit = cfTurnCache.get(cacheKey);
+        if (hit && hit.token === token && nowSec < hit.cacheUntil) {
+            return { ...hit.result, ttl: Math.max(60, hit.result.expiresAt - nowSec) };
+        }
+        if (hit) cfTurnCache.delete(cacheKey);
+    }
     let res;
     try {
         res = await fetch(`${base}/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`, {
@@ -409,7 +519,15 @@ async function cloudflareTurnCredentials(env, subject) {
     const kept = servers
         .map(s => ({ ...s, urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter(u => !port53(u)) }))
         .filter(s => s.urls.length);
-    return { iceServers: kept.length ? kept : servers, ttl, expiresAt: Math.floor(Date.now() / 1000) + ttl };
+    const result = { iceServers: kept.length ? kept : servers, ttl, expiresAt: Math.floor(Date.now() / 1000) + ttl };
+    if (cacheKey) {
+        if (cfTurnCache.size >= TURN_CACHE_MAX && !cfTurnCache.has(cacheKey)) {
+            const oldest = cfTurnCache.keys().next().value;
+            if (oldest !== undefined) cfTurnCache.delete(oldest);
+        }
+        cfTurnCache.set(cacheKey, { token, result, cacheUntil: nowSec + cacheSec });
+    }
+    return result;
 }
 
 /** Bearer value of an Authorization header. */

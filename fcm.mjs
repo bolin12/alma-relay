@@ -23,12 +23,15 @@ const EARLY_RENEW_MS = 5 * 60 * 1000;
 /** FCM's data payload limit is 4096 bytes. */
 const MAX_DATA_BYTES = 4000;
 
+const fcmEncoder = new TextEncoder();
+const FCM_TOKEN_RE = /^[A-Za-z0-9_:-]{100,4096}$/;
+
 const b64url = bytes =>
     btoa(String.fromCharCode(...new Uint8Array(bytes)))
         .replace(/\+/g, '-')
         .replace(/\//g, '_')
         .replace(/=+$/, '');
-const b64urlText = text => b64url(new TextEncoder().encode(text));
+const b64urlText = text => b64url(fcmEncoder.encode(text));
 
 function pemToPkcs8(pem) {
     const body = String(pem)
@@ -61,7 +64,7 @@ export class FcmSender {
         const header = b64urlText(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
         const claims = b64urlText(JSON.stringify({ iss: this.clientEmail, scope: SCOPE, aud: TOKEN_URL, iat, exp: iat + 3600 }));
         const signingInput = `${header}.${claims}`;
-        const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', this.cryptoKey, new TextEncoder().encode(signingInput));
+        const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', this.cryptoKey, fcmEncoder.encode(signingInput));
         return `${signingInput}.${b64url(sig)}`;
     }
 
@@ -113,11 +116,11 @@ export function isAndroid(n) {
 /** Sanity-check one Android notification; returns a reason or null. */
 export function validateFcmNotification(n) {
     if (!n || typeof n !== 'object') return 'BadNotification';
-    if (typeof n.token !== 'string' || !/^[A-Za-z0-9_:-]{100,4096}$/.test(n.token)) return 'BadDeviceToken';
+    if (typeof n.token !== 'string' || !FCM_TOKEN_RE.test(n.token)) return 'BadDeviceToken';
     const data = n.payload?.data;
     if (!data || typeof data !== 'object') return 'PayloadEmpty';
     if (Object.values(data).some(v => typeof v !== 'string')) return 'BadPayload';
-    if (new TextEncoder().encode(JSON.stringify(data)).length > MAX_DATA_BYTES) return 'PayloadTooLarge';
+    if (fcmEncoder.encode(JSON.stringify(data)).length > MAX_DATA_BYTES) return 'PayloadTooLarge';
     return null;
 }
 
@@ -145,28 +148,26 @@ export function fcmResult(status, bodyText) {
     return { status, reason: typeof reason === 'string' ? reason : undefined };
 }
 
-/** Deliver Android notifications. Never throws: a failure becomes `{status: 0, reason}`. */
+/** Deliver Android notifications concurrently in frame order. Never throws: a failure becomes `{status: 0, reason}`. */
 export async function sendFcm(sender, notifications, fetchImpl = fetch) {
-    const results = [];
-    for (const n of notifications) {
-        const invalid = validateFcmNotification(n);
-        if (invalid) {
-            results.push({ token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: invalid });
-            continue;
-        }
-        try {
-            const auth = await sender.token(fetchImpl);
-            const res = await fetchImpl(sender.endpoint, {
-                method: 'POST',
-                headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
-                body: JSON.stringify(fcmMessage(n)),
-            });
-            results.push({ token: n.token, ...fcmResult(res.status, await res.text()) });
-        } catch (err) {
-            results.push({ token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) });
-        }
-    }
-    return results;
+    const endpoint = sender.endpoint;
+    return Promise.all(
+        notifications.map(async n => {
+            const invalid = validateFcmNotification(n);
+            if (invalid) return { token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: invalid };
+            try {
+                const auth = await sender.token(fetchImpl);
+                const res = await fetchImpl(endpoint, {
+                    method: 'POST',
+                    headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
+                    body: JSON.stringify(fcmMessage(n)),
+                });
+                return { token: n.token, ...fcmResult(res.status, await res.text()) };
+            } catch (err) {
+                return { token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) };
+            }
+        })
+    );
 }
 
 /**

@@ -24,6 +24,7 @@ import {
     BODY_WINDOW,
     PROTOCOL,
     VERSION,
+    ackEagerForWindow,
     authorize,
     b64decode,
     b64encode,
@@ -31,6 +32,9 @@ import {
     closeReason,
     decodeBinary,
     encodeBinary,
+    encodeBinaryPre,
+    encodeId,
+    formatAck,
     isTokenHash,
     negotiateProtocol,
     parseClientPath,
@@ -398,7 +402,9 @@ export class TunnelDO extends DurableObject {
         this._clients = null; // null = unhydrated, else Map<id, { ws, id, agentClosed }>
         this._clientByWs = new WeakMap(); // ws -> { ws, id, agentClosed }
         // Protocol 3: response body / WebSocket bytes acknowledged per stream.
-        this.acks = new AckBatcher((id, n) => this.sendToAgent({ t: 'ack', id, n }));
+        // Eager threshold scales with FLOW_STREAM_WINDOW_KB (up to 512 KiB) to cut control frames.
+        const win = streamWindow(env.FLOW_STREAM_WINDOW_KB);
+        this.acks = new AckBatcher((id, n) => this.sendRawToAgent(formatAck(id, n)), { eager: ackEagerForWindow(win) });
         // APNs token source (apnsTokens above); null when the deployment has
         // no APNS_KEY secret — the agent is then told `unsupported` and the
         // desktop stops trying.
@@ -535,8 +541,9 @@ export class TunnelDO extends DurableObject {
         for (const ws of this.ctx.getWebSockets('client')) {
             const att = ws.deserializeAttachment();
             if (att?.role === 'client' && att.id) {
-                const rec = { ws, id: String(att.id), agentClosed: !!att.agentClosed };
-                map.set(rec.id, rec);
+                const cid = String(att.id);
+                const rec = { ws, id: cid, idBytes: encodeId(cid), agentClosed: !!att.agentClosed };
+                map.set(cid, rec);
                 this._clientByWs.set(ws, rec);
             }
         }
@@ -546,6 +553,16 @@ export class TunnelDO extends DurableObject {
 
     agentSocket() {
         return this.agentInfo()?.ws || null;
+    }
+
+    sendRawToAgent(raw, agent = this.agentInfo()) {
+        if (!agent) return false;
+        try {
+            agent.ws.send(raw);
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     sendToAgent(frame, agent = this.agentInfo()) {
@@ -574,6 +591,17 @@ export class TunnelDO extends DurableObject {
         }
     }
 
+    /** A binary frame using pre-encoded stream id bytes (zero per-frame id scan). */
+    sendBinaryPreToAgent(kind, idBytes, payload, agent = this.agentInfo()) {
+        if (!agent) return false;
+        try {
+            agent.ws.send(encodeBinaryPre(kind, idBytes, payload));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     /** A phone WebSocket message (string or ArrayBuffer), in the form the agent speaks. */
     sendWsToAgent(id, message, agent = this.agentInfo(), clientRec = this.ensureClients().get(id)) {
         // The desktop is done with this socket (it answered wclose or werr):
@@ -582,7 +610,11 @@ export class TunnelDO extends DurableObject {
         if (!agent) return false;
         const isBinary = typeof message !== 'string';
         if (agent.proto >= 2) {
-            return this.sendBinaryToAgent(isBinary ? BIN.WBIN : BIN.WTEXT, id, isBinary ? new Uint8Array(message) : message, agent);
+            const kind = isBinary ? BIN.WBIN : BIN.WTEXT;
+            const payload = isBinary ? new Uint8Array(message) : message;
+            return clientRec?.idBytes
+                ? this.sendBinaryPreToAgent(kind, clientRec.idBytes, payload, agent)
+                : this.sendBinaryToAgent(kind, id, payload, agent);
         }
         return this.sendToAgent(isBinary ? { t: 'wmsg', id, b: b64encode(new Uint8Array(message)) } : { t: 'wmsg', id, s: message }, agent);
     }
@@ -664,7 +696,7 @@ export class TunnelDO extends DurableObject {
         const [client, server] = Object.values(pair);
         this.ctx.acceptWebSocket(server, ['client', `c:${id}`]);
         server.serializeAttachment({ role: 'client', id });
-        const rec = { ws: server, id, agentClosed: false };
+        const rec = { ws: server, id, idBytes: encodeId(id), agentClosed: false };
         clients.set(id, rec);
         this._clientByWs.set(server, rec);
         this.preOpenQueues.set(id, { frames: [], bytes: 0 });
@@ -674,13 +706,15 @@ export class TunnelDO extends DurableObject {
     }
 
     async tunnelHttp(request) {
-        const agent = this.agentSocket();
+        const agent = this.agentInfo();
         if (!agent) return offline();
 
         const url = new URL(request.url);
         const id = this.nextId('h');
         // Protocol 2 streams the body after `hreq`; protocol 1 sends it whole.
-        const streaming = this.agentProto() >= 2 && request.body !== null;
+        const streaming = agent.proto >= 2 && request.body !== null;
+        const rawCL = Number(request.headers.get('content-length'));
+        const expectedLen = Number.isFinite(rawCL) && rawCL > 0 ? rawCL : 0;
 
         let body = null;
         if (!streaming && request.body) {
@@ -746,7 +780,7 @@ export class TunnelDO extends DurableObject {
         // are acknowledged, so the desktop keeps at most its window queued
         // here for a phone that reads slowly — and only on this stream.
         const QUEUE_MARK = 256 * 1024;
-        const acks = this.agentProto() >= 3;
+        const acks = agent.proto >= 3;
         const stream = new ReadableStream(
             {
                 start(controller) {
@@ -814,7 +848,7 @@ export class TunnelDO extends DurableObject {
             this.pending.delete(id);
             return json(502, { error: 'Desktop disconnected from relay' });
         }
-        if (streaming) this.pumpBody(id, entry, request.body, armHeadTimer);
+        if (streaming) this.pumpBody(id, entry, request.body, armHeadTimer, expectedLen);
         else armHeadTimer();
 
         const res = await head;
@@ -859,7 +893,8 @@ export class TunnelDO extends DurableObject {
      * than BODY_WINDOW bytes ahead of its `hack`s. A desktop that reads
      * slowly slows the phone's upload down instead of filling this DO.
      */
-    async pumpBody(id, entry, body, armHeadTimer) {
+    async pumpBody(id, entry, body, armHeadTimer, expectedLen = 0) {
+        const idBytes = encodeId(id);
         const live = () => this.pending.get(id) === entry;
         const maxBody = streamMaxBody(this.env);
         const reader = body.getReader();
@@ -891,7 +926,7 @@ export class TunnelDO extends DurableObject {
             const slice = parts.length === 1 ? parts[0] : concatBytes(parts, pendingBytes);
             parts.length = 0;
             pendingBytes = 0;
-            if (!this.sendBinaryToAgent(BIN.HBODY, id, slice)) {
+            if (!this.sendBinaryPreToAgent(BIN.HBODY, idBytes, slice)) {
                 abort(502, 'Desktop disconnected from relay');
                 return false;
             }
@@ -920,6 +955,8 @@ export class TunnelDO extends DurableObject {
                     offset += take;
                     if (pendingBytes >= BODY_SLICE && !(await flush())) return giveUp();
                 }
+                // Flush immediately once declared Content-Length arrives instead of waiting COALESCE_MS (10 ms).
+                if (expectedLen > 0 && size >= expectedLen && pendingBytes > 0 && !(await flush())) return giveUp();
             }
             if (!(await flush())) return;
         } catch {
@@ -984,8 +1021,9 @@ export class TunnelDO extends DurableObject {
                 const clients = this.ensureClients();
                 clientRec = clients.get(String(attachment.id));
                 if (!clientRec) {
-                    clientRec = { ws, id: String(attachment.id), agentClosed: !!attachment.agentClosed };
-                    clients.set(clientRec.id, clientRec);
+                    const cid = String(attachment.id);
+                    clientRec = { ws, id: cid, idBytes: encodeId(cid), agentClosed: !!attachment.agentClosed };
+                    clients.set(cid, clientRec);
                 }
                 this._clientByWs.set(ws, clientRec);
             }

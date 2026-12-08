@@ -23,12 +23,15 @@ export const TOKEN_TTL_MS = 45 * 60 * 1000;
 const HOSTS = { production: 'api.push.apple.com', development: 'api.sandbox.push.apple.com' };
 const MAX_BATCH = 64;
 
+const apnsEncoder = new TextEncoder();
+const DEVICE_TOKEN_RE = /^[0-9a-f]{64,200}$/;
+
 const b64url = bytes =>
     btoa(String.fromCharCode(...new Uint8Array(bytes)))
         .replace(/\+/g, '-')
         .replace(/\//g, '_')
         .replace(/=+$/, '');
-const b64urlText = text => b64url(new TextEncoder().encode(text));
+const b64urlText = text => b64url(apnsEncoder.encode(text));
 
 function pemToPkcs8(pem) {
     const body = String(pem)
@@ -93,7 +96,7 @@ export class ApnsSigner {
         const signingInput = `${header}.${claims}`;
         // WebCrypto ECDSA signatures are already r||s (IEEE P1363), which is
         // exactly the JWS encoding — no DER juggling.
-        const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.cryptoKey, new TextEncoder().encode(signingInput));
+        const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.cryptoKey, apnsEncoder.encode(signingInput));
         this.cached = { token: `${signingInput}.${b64url(sig)}`, at: now };
         return this.cached;
     }
@@ -161,12 +164,22 @@ export function apnsTopic(env) {
 /** Sanity-check one notification from the agent; returns a reason or null. */
 export function validateNotification(n) {
     if (!n || typeof n !== 'object') return 'BadNotification';
-    if (typeof n.token !== 'string' || !/^[0-9a-f]{64,200}$/.test(n.token)) return 'BadDeviceToken';
+    if (typeof n.token !== 'string' || !DEVICE_TOKEN_RE.test(n.token)) return 'BadDeviceToken';
     if (!n.payload || typeof n.payload !== 'object') return 'PayloadEmpty';
     // Apple's limit is 4096 bytes; .length counts UTF-16 units, so a payload
     // of multi-byte characters could slip past it (FCM counts bytes).
-    if (new TextEncoder().encode(JSON.stringify(n.payload)).length > 4096) return 'PayloadTooLarge';
+    if (apnsEncoder.encode(JSON.stringify(n.payload)).length > 4096) return 'PayloadTooLarge';
     return null;
+}
+
+/** Validate and serialize payload once (avoids double JSON.stringify on send). */
+export function prepareNotification(n) {
+    if (!n || typeof n !== 'object') return { error: 'BadNotification', body: '' };
+    if (typeof n.token !== 'string' || !DEVICE_TOKEN_RE.test(n.token)) return { error: 'BadDeviceToken', body: '' };
+    if (!n.payload || typeof n.payload !== 'object') return { error: 'PayloadEmpty', body: '' };
+    const body = JSON.stringify(n.payload);
+    if (apnsEncoder.encode(body).length > 4096) return { error: 'PayloadTooLarge', body: '' };
+    return { error: null, body };
 }
 
 export function apnsRequestHeaders(token, topic, n) {
@@ -198,35 +211,63 @@ export function resultFromResponse(status, bodyText) {
     return { status, reason: typeof reason === 'string' ? reason : undefined };
 }
 
+const verifiedTokens = new WeakMap(); // signer -> last provider token Apple accepted (200/non-403)
+
 /**
- * Deliver a batch through the platform `fetch` (Cloudflare Workers negotiate
- * HTTP/2 to Apple by themselves). Never throws: a network failure becomes
- * `{status: 0, reason}` for that token.
+ * Deliver a batch concurrently through the platform `fetch` (Cloudflare Workers
+ * multiplex HTTP/2 streams to Apple automatically). Preserves frame order and
+ * never throws. If the provider token has not been confirmed yet, probes the
+ * first valid notification before fanning out the rest so an expired token
+ * causes at most one 403 refresh instead of an N-way retry storm.
  */
 export async function sendWithFetch(signer, topic, notifications, fetchImpl = fetch) {
-    const results = [];
-    for (const n of clampBatch(notifications)) {
-        const invalid = validateNotification(n);
-        if (invalid) {
-            results.push({ token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: invalid });
-            continue;
-        }
+    const batch = clampBatch(notifications);
+    const prepared = batch.map(n => ({ n, ...prepareNotification(n) }));
+    const results = new Array(batch.length);
+
+    const deliverOne = async (item, authOverride) => {
+        const { n, error, body } = item;
+        if (error) return { token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: error };
         try {
             const post = async auth => {
                 const res = await fetchImpl(`https://${apnsHost(n.environment)}/3/device/${n.token}`, {
                     method: 'POST',
                     headers: apnsRequestHeaders(auth, topic, n),
-                    body: JSON.stringify(n.payload),
+                    body,
                 });
                 return resultFromResponse(res.status, await res.text());
             };
-            const auth = await signer.token();
+            let auth = authOverride ?? (await signer.token());
             let result = await post(auth);
-            if (isExpiredProviderToken(result)) result = await post(await signer.refresh(auth));
-            results.push({ token: n.token, ...result });
+            if (isExpiredProviderToken(result)) {
+                auth = await signer.refresh(auth);
+                result = await post(auth);
+            }
+            if (!isExpiredProviderToken(result) && result.status > 0) {
+                verifiedTokens.set(signer, auth);
+            }
+            return { token: n.token, ...result };
         } catch (err) {
-            results.push({ token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) });
+            return { token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) };
         }
+    };
+
+    const firstValidIdx = prepared.findIndex(p => !p.error);
+    if (firstValidIdx === -1) {
+        return prepared.map(p => ({ token: typeof p.n?.token === 'string' ? p.n.token : '', status: 400, reason: p.error }));
     }
-    return results;
+    const currentAuth = await signer.token();
+    const alreadyVerified = verifiedTokens.get(signer) === currentAuth;
+    if (!alreadyVerified && prepared.length > 1) {
+        results[firstValidIdx] = await deliverOne(prepared[firstValidIdx], currentAuth);
+        const freshAuth = await signer.token();
+        await Promise.all(
+            prepared.map(async (item, idx) => {
+                if (idx === firstValidIdx) return;
+                results[idx] = await deliverOne(item, freshAuth);
+            })
+        );
+        return results;
+    }
+    return Promise.all(prepared.map(item => deliverOne(item, currentAuth)));
 }
